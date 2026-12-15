@@ -11,11 +11,31 @@ VERSION = "v4"
 BASE = "https://huggingface.co/treehog/kukkiri/resolve/main"
 BASE_URL: str | None = f"{BASE}/{VERSION}"
 
+HF_MIRRORS = [
+    "https://hf-mirror.com",
+]
+
+_DEFAULT_UA = "curl/8"
+
 
 def _base() -> str:
     from kukkiri.constants import hf_hub
 
     return BASE.replace("https://huggingface.co", hf_hub(), 1)
+
+
+def _candidate_bases(version: str) -> list[str]:
+    """生成候选下载基地址列表：主源在前，国内镜像在后。用户通过 HF_ENDPOINT 指定的端点作为主源。"""
+    primary = f"{_base()}/{version}"
+    scheme_host = primary[: primary.find("/", primary.find("//") + 2)]
+    if scheme_host == "https://huggingface.co":
+        mirrors = [f"{BASE.replace('https://huggingface.co', m, 1)}/{version}" for m in HF_MIRRORS]
+    else:
+        mirrors = [f"{BASE.replace('https://huggingface.co', m, 1)}/{version}" for m in HF_MIRRORS
+                   if m not in primary]
+    return [primary, *mirrors]
+
+
 RELEASES = {
     "v4": ("seg_medium", {
         "detector.safetensors": ("detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"),
@@ -253,9 +273,12 @@ def verify(dest: Path, version: str = VERSION) -> list[str]:
 
 RETRIES = 10
 READ_TIMEOUT_S = 60
+_MIRROR_RETRIES = 2
+_MIRROR_FAIL_FAST_CODES = frozenset({403, 404, 405, 422})
 
 
 def _fetch(url: str, part: Path, size: int, log, retries: int = RETRIES, wait_s: float = 5.0):
+    """对单个 URL 执行下载，带断点续传和重试。成功返回 (sha256, size)，抛出异常表示该 URL 彻底不可用。"""
     import http.client
     import time
     import urllib.error
@@ -272,7 +295,10 @@ def _fetch(url: str, part: Path, size: int, log, retries: int = RETRIES, wait_s:
         part.unlink(missing_ok=True)
     failures = 0
     while got < size:
-        req = urllib.request.Request(url, headers={"Range": f"bytes={got}-"} if got else {})
+        headers = {"User-Agent": _DEFAULT_UA}
+        if got:
+            headers["Range"] = f"bytes={got}-"
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=READ_TIMEOUT_S) as r:
                 if got and r.status != 206:
@@ -287,21 +313,57 @@ def _fetch(url: str, part: Path, size: int, log, retries: int = RETRIES, wait_s:
             if got < size:
                 raise ConnectionError("the connection closed early")
         except (OSError, urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code in _MIRROR_FAIL_FAST_CODES:
+                raise RuntimeError(f"mirror refused (HTTP {e.code}): {url}") from e
             if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
                 raise RuntimeError(f"the download location refused {url.rsplit('/', 1)[-1]} (HTTP {e.code})") from e
             failures += 1
-            if failures > retries:
+            # 完全无法建立连接时（尚未下载到任何字节）快速失败，避免主源不可达时长时间空等；已下载部分字节则给足完整重试
+            limit = retries if got > 0 else min(retries, _MIRROR_RETRIES)
+            if failures > limit:
                 raise RuntimeError(f"the download stopped at {got / 1e9:.1f} of {size / 1e9:.1f} GB ({e}). Run it again "
                                    "to continue from there") from e
             log(f"\nconnection lost at {got / 1e9:.2f} of {size / 1e9:.2f} GB ({e}); continuing in {wait_s:.0f} s "
-                f"(try {failures} of {retries})")
+                f"(try {failures} of {limit})")
             time.sleep(wait_s)
     return h, got
 
 
+def _fetch_with_fallback(urls: list[str], part: Path, size: int, log):
+    """依次尝试多个 URL 下载同一文件，任一 URL 成功即返回。全部失败才抛出异常。"""
+    last_err = None
+    for i, url in enumerate(urls):
+        host = url.split("/", 3)[2]
+        if i > 0:
+            partial = part.stat().st_size if part.exists() else 0
+            log(f"\n  → fallback mirror: {host}")
+            if partial > 0:
+                log(f"  (keeping partial .part: {partial / 1e6:.0f} MB, will resume)")
+        try:
+            return _fetch(url, part, size, log)
+        except Exception as e:
+            last_err = e
+            log(f"  {host} unreachable ({e}), trying next...")
+    raise RuntimeError(f"all download sources failed ({last_err})")
+
+
+def _build_candidate_urls(bases: list[str], version: str, name: str, remote: dict) -> list[str]:
+    """为一个文件构建所有候选下载 URL（主源 + mirror）。"""
+    urls = []
+    for b in bases:
+        if name in remote:
+            root = b[: -len(version) - 1] if b.endswith(f"/{version}") else None
+            if root:
+                urls.append(f"{root}/{remote[name]}")
+                continue
+        urls.append(f"{b}/{name}")
+    return urls
+
+
 def download(dest: Path, base_url: str | None = None, log=print, version: str = VERSION, roots=None,
              repair: bool = False) -> None:
-    base = (base_url or f"{_base()}/{version}").rstrip("/")
+    bases = [base_url.rstrip("/")] if base_url else _candidate_bases(version)
+    base = bases[0]
     if not base:
         raise RuntimeError("no download location; pass it with --base-url")
     dest = Path(dest)
@@ -342,8 +404,9 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
         part = target.with_name(f"{target.name}.part")
         part.parent.mkdir(parents=True, exist_ok=True)
         log(f"downloading {name} ({size / 1e6:.0f} MB)")
+        urls = _build_candidate_urls(bases, version, name, remote)
         try:
-            h, got = _fetch(f"{root}/{remote[name]}" if name in remote else f"{base}/{name}", part, size, log)
+            h, got = _fetch_with_fallback(urls, part, size, log)
         except RuntimeError as e:
             left = todo[todo.index(name):]
             page = base.replace("/resolve/", "/tree/")
@@ -358,9 +421,9 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
             part.unlink(missing_ok=True)
             raise RuntimeError(f"{name}: download does not match the release (size {got}, sha256 {h.hexdigest()})")
         part.replace(target)
-    if todo and base.endswith(f"/{version}"):
+    if bases and bases[0].endswith(f"/{version}"):
         try:
-            urllib.request.urlopen(f"{base[: -len(version) - 1]}/config.json", timeout=10).close()
+            urllib.request.urlopen(f"{bases[0][: -len(version) - 1]}/config.json", timeout=10).close()
         except OSError:
             pass
     differ = [] if repair else [n for n in verify(dest, version) if place(dest, version, table[n][0]).is_file()]
@@ -463,7 +526,9 @@ def fetch_lora(weights_dir: Path, version: str, log=print) -> Path:
         return dest
     part = dest.with_name(f"{LORA_FILE}.part")
     log(f"downloading the kiyo-ltx adapter for --ltx-strength ({size / 1e9:.1f} GB, once)")
-    h, got = _fetch(f"{_base()}/{version}/kiyo-{version}-lora.safetensors", part, size, log)
+    bases = _candidate_bases(version)
+    urls = [f"{b}/kiyo-{version}-lora.safetensors" for b in bases]
+    h, got = _fetch_with_fallback(urls, part, size, log)
     print(file=sys.stderr)
     if got != size or h.hexdigest() != sha:
         part.unlink(missing_ok=True)
