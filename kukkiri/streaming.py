@@ -374,7 +374,7 @@ def _hand_back_idle() -> None:
     _idle_last[0] = now
     torch.cuda.empty_cache()
 
-def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2 * CLIP, layer_sink=None) -> set[int]:
+def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2 * CLIP, layer_sink=None, on_change=None) -> set[int]:
     pending, by_frame = source.pending, source.by_frame
     frame_hw = getattr(frames, "hw", None) or frames[0].shape[:2]
     acc: dict = {}
@@ -410,6 +410,8 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
             if trs and _blend_frame_gpu(nxt, sorted(trs, key=lambda t: (nxt in t.fade, t.start, t.track_id)), acc, f, frame_hw,
                                         layer, ahead):
                 touched.add(nxt)
+                if on_change is not None:
+                    on_change(nxt)
             if layer_sink:
                 layer_sink(nxt, layer)
             t1 = _time.time()

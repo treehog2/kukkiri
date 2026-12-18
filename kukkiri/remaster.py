@@ -947,6 +947,13 @@ def _restore_once(
     input_bitrate = info.get("bit_rate") if readable == src and not original else probe(original or src).get("bit_rate")
     src = readable
     fps, stride = stream_rate(info, cfg, src.name, src)
+    smart = cfg.codec == "smart"
+    if smart and (part or frame_range or patch or live_dir or cfg.vr or cfg.full_frame or cfg.bitrate or
+                  stride != 1 or info.get("rotation") or dst.suffix.lower() != ".mp4" or
+                  _output_size(int(info["height"]), int(info["width"]), cfg.max_pixels)):
+        shutil.rmtree(work, ignore_errors=True)
+        raise Explained("smart render needs original dimensions and frame rate (use --keep-fps), "
+                        "MP4 output and no split, rotation, VR, full-frame, patch, live or bitrate options")
     n_frames = int(info.get("nb_frames") or 0)
     height = int(info.get("height") or 0)
     if threshold is None and cfg.vr:
@@ -1014,7 +1021,7 @@ def _restore_once(
     n_all = n_frames
     n_frames = len(frames) if frame_range else n_frames or len(frames)
     try:
-        repeats = frame_repeats(src, fps, int(info.get("nb_frames") or 0), float(info.get("duration") or 0), stride)
+        repeats = None if smart else frame_repeats(src, fps, int(info.get("nb_frames") or 0), float(info.get("duration") or 0), stride)
     except (OSError, subprocess.CalledProcessError, ValueError):
         repeats = None
     if repeats and frame_range:
@@ -1033,28 +1040,44 @@ def _restore_once(
         cap = int(cap * HEVC_BITRATE_SHARE)
     if cfg.bitrate:
         cap = int(cfg.bitrate * 1e6)
-    logger.info(f"encode: source {(input_bitrate or 0) / 1e6:.2f} Mbps -> cap {cap / 1e6 if cap else None} Mbps")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    mux = _RawPart(dst) if part else LiveMuxer(
-        src, dst, fps, n_out / fps, live_dir=Path(live_dir) if live_dir else None, ffmpeg=ffmpeg,
-        sar=info.get("sar"), size=(frames.hw[1], frames.hw[0]), rotation=info.get("rotation", 0), codec=cfg.codec,
-        subtitles=subtitles, comment=output_comment(made_with(cfg, weights_dir)),
-    )
-    idr_period = mux.idr_period(fps) if live_dir else fragment_idr_period(fps)
-    if part and not idr_period:
-        idr_period = LiveMuxer.idr_period(fps)
-    writer = None
-    if device.nv_video():
+    if smart:
+        from kukkiri.smart_render import SmartOutput
+        from kukkiri.video_io import MP4_TEXT_SUBTITLES
+
         try:
-            writer = GpuVideoWriter(
-                work / "video.mp4", frames.hw[1], frames.hw[0], fps, qp=qp, ffmpeg=ffmpeg, max_bitrate=cap,
-                preset=cfg.preset, stream=mux.stdin, idr_period=idr_period, codec=cfg.codec,
-            )
-        except Exception as e:
-            logger.warning(f"the GPU video encoder did not open, encoding with ffmpeg on the CPU (slower): {e}")
-    if writer is None:
-        writer = FfmpegVideoWriter(frames.hw[1], frames.hw[0], fps, qp, mux.stdin, max_bitrate=cap, idr_period=idr_period,
-                                   ffmpeg=ffmpeg, codec=cfg.codec)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            mux = writer = SmartOutput(src, dst, fps, n_out / fps, ffmpeg=ffmpeg,
+                                       size=(frames.hw[1], frames.hw[0]), subtitles=subtitles,
+                                       text_subtitle_codecs=MP4_TEXT_SUBTITLES,
+                                       comment=output_comment(made_with(cfg, weights_dir)))
+            mux.quality = "higher" if bitrate_factor > 1 else "smaller" if bitrate_factor < 1 else "same"
+        except BaseException:
+            frames.stop()
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+    else:
+        logger.info(f"encode: source {(input_bitrate or 0) / 1e6:.2f} Mbps -> cap {cap / 1e6 if cap else None} Mbps")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        mux = _RawPart(dst) if part else LiveMuxer(
+            src, dst, fps, n_out / fps, live_dir=Path(live_dir) if live_dir else None, ffmpeg=ffmpeg,
+            sar=info.get("sar"), size=(frames.hw[1], frames.hw[0]), rotation=info.get("rotation", 0), codec=cfg.codec,
+            subtitles=subtitles, comment=output_comment(made_with(cfg, weights_dir)),
+        )
+        idr_period = mux.idr_period(fps) if live_dir else fragment_idr_period(fps)
+        if part and not idr_period:
+            idr_period = LiveMuxer.idr_period(fps)
+        writer = None
+        if device.nv_video():
+            try:
+                writer = GpuVideoWriter(
+                    work / "video.mp4", frames.hw[1], frames.hw[0], fps, qp=qp, ffmpeg=ffmpeg, max_bitrate=cap,
+                    preset=cfg.preset, stream=mux.stdin, idr_period=idr_period, codec=cfg.codec,
+                )
+            except Exception as e:
+                logger.warning(f"the GPU video encoder did not open, encoding with ffmpeg on the CPU (slower): {e}")
+        if writer is None:
+            writer = FfmpegVideoWriter(frames.hw[1], frames.hw[0], fps, qp, mux.stdin, max_bitrate=cap, idr_period=idr_period,
+                                       ffmpeg=ffmpeg, codec=cfg.codec)
     patcher = None
     if patch:
         from kukkiri.patch import FFMPEG_READER, GPU_READER, PatchWriter, identity, pack_repeats
@@ -1202,13 +1225,15 @@ def _restore_once(
             producer.start()
             with _one_opencv_thread(getattr(frames, "device", None) is not None):
                 touched = restore_stream(source, frames, restorer, sink, min_ahead=window,
-                                         layer_sink=layer_sink if patcher else None)
+                                         layer_sink=layer_sink if patcher else None,
+                                         **({"on_change": mux.changed.add} if smart else {}))
             producer.join()
         if "error" in pstats:
             raise pstats["error"]
         if n_frames and pstats["n_frames"] < n_frames - max(2, round(fps)):
             raise SourceTruncated(pstats["n_frames"], n_frames, fps)
-        writer.close()
+        if not smart:
+            writer.close()
         _uncap(capped)
     except BaseException as e:
         logger.error(
@@ -1223,7 +1248,8 @@ def _restore_once(
             source.abort()
         if producer is not None:
             producer.join(timeout=30)
-        writer.abort()
+        if not smart:
+            writer.abort()
         if patcher and not patch_failed:
             patcher.abort()
         why = mux.failure()
@@ -1252,6 +1278,9 @@ def _restore_once(
     try:
         mux.close()
     except BaseException:
+        if smart:
+            mux.kill()
+            shutil.rmtree(work, ignore_errors=True)
         if patcher and not patch_failed:
             patcher.abort()
         raise
