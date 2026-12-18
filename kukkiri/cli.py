@@ -653,6 +653,8 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
         _free_previous_models()
         minutes = PASSES_PART_MIN if _ltx_in_passes(src, cfg) else SPLIT_PART_MIN
         minutes = float(os.environ.get("KUKKIRI_SPLIT_MINUTES", minutes))
+        if getattr(args, "resume", False):
+            minutes = _resume_minutes(src, minutes, section)
         remaster = partial(remaster_split, gpus=gpus, part_minutes=minutes, original=original, section=section,
                            restart=getattr(args, "restart", False))
     from kukkiri.mux import partial_path
@@ -725,6 +727,19 @@ PASSES_PART_MIN = 30
 PASSES_FROM_MIN = 45
 
 
+def _resume_minutes(src: Path, default: float, section: tuple | None = None) -> float:
+    """Under --resume even short videos get checkpoints: a part every quarter of the film, a minute at least."""
+    from kukkiri.video_io import probe
+
+    try:
+        minutes = float(probe(src).get("duration") or 0) / 60
+        if section:
+            minutes = (section[1] or max(0.0, minutes * 60 - section[0])) / 60
+    except (OSError, ValueError, TypeError):
+        return default
+    return max(1.0, min(default, minutes / 4)) if minutes > 0 else default
+
+
 def _ltx_in_passes(src: Path, cfg) -> bool:
     from kukkiri.remaster import _above_1080p, _ltx_staged
     from kukkiri.video_io import probe
@@ -744,6 +759,8 @@ def _split_gpus(args, src: Path, dst: Path, cfg) -> list[int | None] | None:
 
     if os.environ.get("KUKKIRI_SPLIT") == "0" or not nv_video():
         return None
+    if getattr(args, "resume", False):
+        return [args.gpu]
     from kukkiri.video_io import probe
 
     info = probe(src)
@@ -1009,6 +1026,9 @@ def main(argv: list[str] | None = None) -> None:
                    "(default: <name>.kukkiri-<model>.mp4 next to each input)")
     r.add_argument("--model", help=f"model to restore with: {', '.join(MODELS)} (default: the latest, {MODELS[0]}); "
                    "restored files are named after it")
+    r.add_argument("--resume", action="store_true",
+                   help="checkpoint the restore in parts so an interrupted run resumes where it stopped, "
+                        "however short the video")
     r.add_argument("--detector", metavar="|".join(DETECTOR_NAMES), help="restore detector every model finds mosaics "
                    f"with (default: KUKKIRI_DETECTOR or {DEFAULT_DETECTOR}; v1: the one each model shipped with)")
     r.add_argument("--previews", action="store_true",

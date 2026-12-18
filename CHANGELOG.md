@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `--resume`: checkpoint a restore in parts so an interrupted run (Stop, crash, reboot) resumes where it stopped, however short the video; the GUI keeps its queue across launches and runs checkpointed
+
 ## 0.19.2
 
 ### New

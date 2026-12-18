@@ -209,6 +209,18 @@ class Job:
     output: Path | None = None
 
 
+def _queue_dump(jobs) -> str:
+    return json.dumps([[str(j.src), j.start, j.duration] for j in jobs])
+
+
+def _queue_load(raw: str):
+    try:
+        rows = json.loads(raw or "")
+    except ValueError:
+        return []
+    return [[str(r[0]), str(r[1] or ""), str(r[2] or "")] for r in rows if isinstance(r, list) and r]
+
+
 def _clock(seconds: float) -> str:
     s = int(round(seconds))
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
@@ -790,6 +802,7 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.cellDoubleClicked.connect(self._open_output)
+        self._load_queue()
 
         self.add_btn = QPushButton()
         self.add_btn.clicked.connect(self._pick_files)
@@ -1555,6 +1568,16 @@ class MainWindow(QMainWindow):
         return row
 
 
+    def _save_queue(self) -> None:
+        self.settings.setValue("queue", _queue_dump(self.jobs))
+
+    def _load_queue(self) -> None:
+        for src, start, duration in _queue_load(self.settings.value("queue", "") or ""):
+            if Path(src).is_file():
+                self.add_files([src])
+                self.set_section(len(self.jobs) - 1, start, duration)
+        self._save_queue()
+
     def add_files(self, paths: list[str]) -> None:
         for path in collect_videos(paths):
             if path.suffix.lower() not in VIDEO_EXTS:
@@ -1571,11 +1594,13 @@ class MainWindow(QMainWindow):
             bar.setTextVisible(False)
             bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setCellWidget(r, _PROGRESS, bar)
+        self._save_queue()
 
     def set_section(self, row: int, start: str, duration: str) -> None:
         job = self.jobs[row]
         job.start, job.duration = start.strip(), duration.strip()
         self.table.item(row, _SECTION).setText(_section_text(job))
+        self._save_queue()
 
     def _edit_section(self, job: Job) -> None:
         if job.status != "Waiting":
@@ -1673,6 +1698,7 @@ class MainWindow(QMainWindow):
             del self.jobs[r]
             if self.current is not None and r < self.current:
                 self.current -= 1
+        self._save_queue()
 
     def _set(self, row: int, status: str | None = None, pct: float | None = None, eta: str | None = None,
              speed: str | None = None, **status_args) -> None:
@@ -1693,6 +1719,7 @@ class MainWindow(QMainWindow):
 
 
     def _start_queue(self) -> None:
+        self._save_queue()
         weights = self._weights_dir()
         if missing(weights, self._version()) and pending_bytes(self._version(), weights):
             msg = tr("kukkiri needs the {model} model weights (about {size}). Download them now into\n{weights}?",
@@ -1730,6 +1757,7 @@ class MainWindow(QMainWindow):
             n += 1
         args = ["-m", "kukkiri", "restore", str(job.src), "-o", str(job.output), "--weights", str(self._weights_dir()),
                 "--model", model]
+        args.append("--resume")
         if self.previews.isChecked():
             args.append("--previews")
         if self.sensitivity.currentData() != "normal":
