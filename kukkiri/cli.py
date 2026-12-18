@@ -1114,7 +1114,33 @@ def main(argv: list[str] | None = None) -> None:
     est.add_argument("input", help="video file")
     est.add_argument("--model", help=f"which model: {', '.join(MODELS)} (default: the latest)")
     est.add_argument("--gpu", type=int, help="which GPU to use, numbered as in nvidia-smi (AMD: as PyTorch lists them; default: the first)")
+    sp = sub.add_parser("splice", help="preview or replace a restored AVC3 section in place")
+    sp.add_argument("target", type=Path, help="full-length AVC3 MP4 result")
+    sp.add_argument("clip", type=Path, nargs="?", help="restored section with the original AAC packets")
+    sp.add_argument("--start", type=_seconds, help="requested start in the full result, e.g. 00:30")
+    sp.add_argument("--duration", type=_seconds, help="requested duration in seconds or HH:MM:SS")
+    mode = sp.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="modify the full result after matching")
+    mode.add_argument("--recover", action="store_true", help="roll back an interrupted edit of this target")
     args = p.parse_args(argv)
+    if args.cmd == "splice":
+        from kukkiri.splice import journal_for, recover, splice
+
+        folder = Path.home() / ".kukkiri" / "splice-backups"
+        try:
+            if args.recover:
+                recover(journal_for(args.target.resolve(strict=True), folder))
+                print("Recovered the previous result.")
+                return
+            if args.clip is None or args.start is None or args.duration is None:
+                sp.error("provide a clip, --start and --duration")
+            result = splice(args.target, args.clip, args.start, args.duration, folder, apply=args.apply)
+        except (OSError, ValueError, RuntimeError) as exc:
+            sp.error(str(exc))
+        action = "Replaced" if args.apply else "Preview"
+        print(f"{action} {result['start']:.6f}s to {result['end']:.6f}s, {result['frames']} frames, "
+              f"{result['written']} bytes to write, {result['appended']} bytes of overflow")
+        return
     if args.cmd in ("restore", "_parts", "download-weights", "check", "estimate"):
         from kukkiri import weights
 
