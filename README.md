@@ -118,6 +118,7 @@ video (`KUKKIRI_SPLIT=1`: about half, in parts, slower).
 | `--full-frame` | kiyo-ltx: redraw the whole picture, for mosaics that are not found otherwise (see Limitations) |
 | `--vr sbs` | side-by-side 180° VR video ([details](docs/vr.md)) |
 | `--patch` | also write a small patch file; `kukkiri apply` rebuilds the restored video from it and the original, no GPU needed (alpha, [details](docs/patches.md)) |
+| `--codec smart` | Experimental single-GPU MP4 output. Copies untouched groups of pictures and re-encodes changed groups with libx264 or libx265. Use `--keep-fps` for high frame rates. |
 | `--codec hevc` | HEVC output: about a third smaller at the same quality (`h264`, the default, plays everywhere) |
 | `--quality smaller` / `higher` | Output size and quality: `same` (the default) is about the source's bitrate, `smaller` about 0.7x (a little softer), `higher` about 1.5x |
 | `--gpu 1` | restore on another NVIDIA GPU (numbered as `nvidia-smi` lists them) |
@@ -126,6 +127,12 @@ video (`KUKKIRI_SPLIT=1`: about half, in parts, slower).
 | `--previews` | also write up to three watermarked before/after clips |
 | `--skip-check` | restore even if the input looks uncensored |
 | `kukkiri check` | test the GPU, driver, disk, model files and ffmpeg |
+
+Smart rendering requires an unrotated 8-bit 4:2:0 AVC or HEVC source with square pixels, known packet timestamps
+and independent IDR groups of up to 1,800 frames. It keeps the source dimensions, codec and timestamps.
+It still runs detection and restoration. Changed groups use constant quality, so output size depends on the input.
+It disables automatic splitting and does not support VR, full-frame processing, patch output, live playback,
+resizing or a target bitrate. Check that your player supports in-band parameter sets (avc3 or hev1).
 
 ## Add mosaics
 

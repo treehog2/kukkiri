@@ -643,7 +643,9 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
     if cfg.ltx and not cfg.full_frame and pick() is Device.CUDA:
         print(_ltx_mode_line(Path(src), cfg), file=sys.stderr)
     existed = Path(dst).exists()
-    gpus = _split_gpus(args, src, dst, cfg)
+    if cfg.codec == "smart" and getattr(args, "gpus", None):
+        raise Explained("smart render requires a single GPU")
+    gpus = None if cfg.codec == "smart" else _split_gpus(args, src, dst, cfg)
     if gpus:
         from functools import partial
 
@@ -658,7 +660,8 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
     from kukkiri.mux import partial_path
 
     subtitles = _subtitle_source(Path(original or src), Path(dst), section=bool(section))
-    print(f"watch it while it restores: open {partial_path(dst)} in VLC once it appears", file=sys.stderr)
+    if cfg.codec != "smart":
+        print(f"watch it while it restores: open {partial_path(dst)} in VLC once it appears", file=sys.stderr)
     _RAN[0] = True
     extra = {}
     if getattr(args, "live", None):
@@ -1051,8 +1054,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="with --vr, the image the studio pixelated: equirect (default), or fisheye for studios whose "
                    "mosaic was pixelated in the camera's fisheye image (its blocks bend into fans near the bottom of "
                    "each eye)")
-    r.add_argument("--codec", choices=["h264", "hevc"], default="h264", help="output video: h264 (plays everywhere, "
-                   "default) or hevc (about a third smaller at the same quality; needs a newer player)")
+    r.add_argument("--codec", choices=["h264", "hevc", "smart"], default="h264", help="output video: h264 (plays everywhere, "
+                   "default) or hevc (about a third smaller at the same quality; needs a newer player), or smart (copy unchanged IDR groups)")
     r.add_argument("--quality", choices=list(QUALITY), default="same", help="output size and quality: same (about the "
                    "source's bitrate, default), smaller (about 0.7x, a little softer) or higher (about 1.5x)")
     r.add_argument("--bitrate", type=_positive, metavar="MBPS", help="output video's average bitrate in Mbps, e.g. 12 "
