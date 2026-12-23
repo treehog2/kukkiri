@@ -465,6 +465,24 @@ def _materialize_res_blocks(*modules: torch.nn.Module) -> None:
                 m.forward = wrap(m.forward)
 
 
+def _compiled_option(device: torch.device, name: str) -> bool:
+    if device.type != "cuda" or rocm() or os.environ.get("KUKKIRI_LTX_VAE_TILES") == "1":
+        return False
+    return os.environ.get(name, "1") != "0"
+
+
+def _compile_dynamic_vae(fn):
+    compiled = torch.compile(fn)
+
+    def dynamic(sample: torch.Tensor, *args, **kwargs):
+        if sample.shape[2] <= 1:
+            return fn(sample, *args, **kwargs)
+        torch._dynamo.mark_dynamic(sample, 2)
+        return compiled(sample, *args, **kwargs)
+
+    return dynamic
+
+
 def _fp16_attention(module: torch.nn.Module) -> None:
 
     def half(fn):
@@ -601,8 +619,12 @@ class LtxRestorer:
             compile_transformer(self.model.velocity_model, CompilationConfig())
             if os.environ.get("KUKKIRI_LTX_MATERIALIZE", "1") != "0":
                 _materialize_res_blocks(self.encoder, self.decoder)
-            self.encoder = torch.compile(self.encoder)
-            self.decoder.forward = torch.compile(self.decoder.forward)
+            if _compiled_option(self.device, "KUKKIRI_LTX_VAE_DYNAMIC"):
+                self.encoder.forward = _compile_dynamic_vae(self.encoder.forward)
+                self.decoder.forward = _compile_dynamic_vae(self.decoder.forward)
+            else:
+                self.encoder = torch.compile(self.encoder)
+                self.decoder.forward = torch.compile(self.decoder.forward)
         if resident_blocks is not None and resident_blocks < len(self.model.velocity_model.transformer_blocks):
             _stream_blocks(self.model.velocity_model.transformer_blocks, resident_blocks, self.device)
 
