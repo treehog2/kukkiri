@@ -77,3 +77,46 @@ def test_dynamic_vae_marks_time_axis_above_one_and_runs_single_frame_eager(monke
     assert len(compiled_wraps) == 1
     assert marked == [(2, 2), (9, 2), (13, 2), (73, 2), (97, 2)]
     assert [c[:2] for c in calls] == [("compiled", t) for t in (2, 9, 13, 73, 97)]
+
+
+@pytest.mark.parametrize(
+    "compiled, dev, env, want_calls",
+    [
+        (True, "cuda", {}, 1),
+        (True, "cuda", {"KUKKIRI_LTX_SINGLE_WARM": "1"}, 1),
+        (True, "cuda", {"KUKKIRI_LTX_SINGLE_WARM": "0"}, 2),
+        (True, "cuda", {"KUKKIRI_ROCM": "1"}, 2),
+        (True, "cuda", {"KUKKIRI_LTX_VAE_TILES": "1"}, 2),
+        (False, "cuda", {}, 2),
+        (True, "cpu", {}, 2),
+    ],
+)
+def test_warm_clips_runs_one_lead_clip_only_on_compiled_untiled_cuda(monkeypatch, compiled, dev, env, want_calls):
+    import numpy as np
+    from kukkiri.geometry import LEAD
+
+    for k in ("KUKKIRI_LTX_SINGLE_WARM", "KUKKIRI_ROCM", "KUKKIRI_LTX_VAE_TILES"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
+    r.compiled = compiled
+    r.device = torch.device(dev)
+    r.canvas = 16
+    seen = []
+
+    def fake_restore(crops, lead=None):
+        assert crops.dtype == np.uint8 and not crops.any()
+        if lead is not None:
+            assert lead.dtype == np.uint8 and not lead.any()
+        seen.append((crops.shape, None if lead is None else lead.shape))
+        return crops
+
+    r.restore_canvas = fake_restore
+    r._warm_clips(24)
+
+    if want_calls == 1:
+        assert seen == [((24, 16, 16, 3), (LEAD, 16, 16, 3))]
+    else:
+        assert seen == [((24, 16, 16, 3), None), ((24, 16, 16, 3), (LEAD, 16, 16, 3))]

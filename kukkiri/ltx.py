@@ -660,7 +660,8 @@ class LtxRestorer:
         from kukkiri.geometry import LEAD
 
         blank = np.zeros((n_frames, self.canvas, self.canvas, 3), np.uint8)
-        self.restore_canvas(blank)
+        if not self.compiled or not _compiled_option(self.device, "KUKKIRI_LTX_SINGLE_WARM"):
+            self.restore_canvas(blank)
         self.restore_canvas(blank, blank[:LEAD])
 
     def restore_clip(self, tr, sp, cc, lead=None) -> np.ndarray:
