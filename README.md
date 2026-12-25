@@ -133,6 +133,30 @@ video (`KUKKIRI_SPLIT=1`: about half, in parts, slower). Temporary files go to t
 | `--skip-check` | restore even if the input looks uncensored |
 | `kukkiri check` | test the GPU, driver, disk, model files and ffmpeg |
 
+### Replace a section in an existing smart render (experimental)
+
+If a newer model improves just one scene, you can reuse the rest of an existing smart render.
+This command needs two compatible **avc3** files, such as those produced by smart rendering.
+It does not work with the default fully re-encoded output. Preview the interval before writing.
+
+```sh
+kukkiri splice full.mp4 section.mp4 --start 02:00 --duration 30
+kukkiri splice full.mp4 section.mp4 --start 02:00 --duration 30 --apply
+```
+
+The clip may include extra lead-in. Matching uses shared AAC packet hashes and video timestamps.
+Only complete groups between common independently decodable keyframes inside the requested interval
+are eligible. The preview reports the actual interval. The target must have a single media data box
+followed by a final movie index, one AVC3 video track and one AAC track. The clip and buffered ranges
+are limited to 512 MiB each. Unsupported layouts or ambiguous matches fail before writing.
+
+**Keep a separate backup and close other programs using the target.** Applying changes edits the
+file in place. Original audio packets are retained. Overflow chunks go at the end of the media data,
+and unused bytes in replaced ranges are zeroed. The file may grow. There is no compaction or undo
+after success. A temporary recovery journal in `~/.kukkiri/splice-backups` is removed after validation.
+After an interrupted write, leave the file in place and run `kukkiri splice full.mp4 --recover` under
+the same account before using it. Recovery requires the original file identity and an intact journal.
+
 ## Add mosaics
 
 ```
