@@ -52,6 +52,10 @@ def _run_reencode(cmd: list[str], vcodec_at: int) -> subprocess.CompletedProcess
 
 
 def repair_source(video: Path, out_dir: Path, ffmpeg: str = "ffmpeg") -> Path:
+    from kukkiri.local_repair import retry
+
+    if (local := retry(video, Path(out_dir))) is not None:
+        return local
     out = Path(out_dir) / "source_repaired.mp4"
     streams = subprocess.run(
         [tool("ffprobe"), "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
