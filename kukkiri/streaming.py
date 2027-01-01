@@ -604,7 +604,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
             else:
                 ccs[k] = fixed_canvas_layout(tr, sp, frame_hw, ltx.canvas)
             ahead.put(tr, sp, wts, ccs[k])
-            if getattr(ltx, "needs_pixels", True) and not getattr(tr, "fisheye", None):
+            if getattr(ltx, "needs_pixels", True):
                 lead = lead_canvas(prev, ccs[k], frames, ltx.canvas) if prev else None
                 outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
                 if wts.get(sp[-1], 1.0) < 1.0:

@@ -182,8 +182,32 @@ def _canvas_gpu(frames_idx: list[int], frames, size: int, rects: list[Box], s: f
 
 def keep_lead(cc: ClipCanvas, restored) -> dict:
     first = len(cc.frames) - SEAM
-    return {cc.frames[j]: (cc.rects[j], cc.pads[j], cc.sizes[j], np.array(restored[j]) if isinstance(restored, np.ndarray)
+    windows = cc.fish or cc.rects
+    return {cc.frames[j]: (windows[j], cc.pads[j], cc.sizes[j], np.array(restored[j]) if isinstance(restored, np.ndarray)
                            else restored[j].clone()) for j in range(first, first + LEAD)}
+
+
+def _fisheye_lead(prev: dict, cc: ClipCanvas, idx: list[int], size: int):
+    """lead_canvas for windows in the fisheye view: both are squares of the same view, so the previous restoration only
+    has to be moved and scaled."""
+    import torch
+    import torch.nn.functional as F
+
+    out = []
+    for crop, i, (u0, v0, side) in zip(cc.crops, idx, cc.fish):
+        (pu, pv, pside), _, _, r = prev[i]
+        r = torch.as_tensor(r).to(crop.device).permute(2, 0, 1)[None].float()
+        m = size * max(1, int(np.ceil(side * r.shape[-1] / (pside * size) - 1e-6)))
+        t = (torch.arange(m, device=crop.device, dtype=torch.float64) + 0.5) / m * side
+        gy, gx = torch.meshgrid((v0 + t - pv) / pside * 2 - 1, (u0 + t - pu) / pside * 2 - 1, indexing="ij")
+        grid = torch.stack([gx, gy], -1)[None].float()
+        seen = (grid.abs().amax(-1) <= 1)[None].float()
+        y = F.grid_sample(r, grid, mode="bicubic", padding_mode="border", align_corners=False)
+        if m != size:
+            y, seen = (F.interpolate(a, size=(size, size), mode="area") for a in (y, seen))
+        y = y.round().clamp(0, 255).to(torch.uint8)[0].permute(1, 2, 0)
+        out.append(torch.where(seen[0, 0, :, :, None] > 0.5, y, crop))
+    return torch.stack(out)
 
 
 def lead_canvas(prev: dict, cc: ClipCanvas, frames, size: int):
@@ -193,6 +217,10 @@ def lead_canvas(prev: dict, cc: ClipCanvas, frames, size: int):
     idx = cc.frames[:LEAD]
     if len(idx) < LEAD or any(i not in prev for i in idx):
         return None
+    if any((len(prev[i][0]) == 3) != bool(cc.fish) for i in idx):
+        return None  # the track changed between the eye view and the fisheye view
+    if cc.fish:
+        return _fisheye_lead(prev, cc, idx, size)
     dev = cc.crops.device if isinstance(cc.crops, torch.Tensor) else torch.device("cpu")
     out = []
     for i, (nx0, ny0, nx1, ny1) in zip(idx, cc.rects):
