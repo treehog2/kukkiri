@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- VR with `--vr-lens fisheye`: mosaics near the bottom of each eye come out much sharper. Their window is now chosen in the fisheye view, where it no longer grows to most of the eye's width
+
+### Fixes
+
+- VR with `--vr-lens fisheye`: only the mosaic and a soft edge around it are replaced. The whole window around it was, which blurred the picture next to the mosaic
+
 ## 0.20.1
 
 ### Improvements

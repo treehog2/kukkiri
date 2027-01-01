@@ -73,10 +73,53 @@ def build_clip_canvas(track, frames_idx: list[int], frames, size: int) -> ClipCa
     return ClipCanvas(list(frames_idx), rects, (s, s), sizes, pads, np.stack(crops))
 
 
+def _square_view(boxes: list, centres: list, n: int, least: int = 0) -> tuple[float, float, float]:
+    side = max(max(b[2] - b[0], b[3] - b[1]) for b in boxes) + 2 * MARGIN_BLOCKS * mosaic_block(n)
+    side = min(max(side, least), n)
+    u, v = (sum((b[k] + b[k + 2]) / 2 for b in centres) / len(centres) for k in (0, 1))
+    return (min(max(u - side / 2, 0), n - side), min(max(v - side / 2, 0), n - side), side)
+
+
+def fisheye_frame_view(track, i: int, n: int, size: int) -> tuple[float, float, float]:
+    from kukkiri.vr import track_box
+
+    hist = [track_box(track, j, n) for j in range(max(track.start, i - LOOKBACK), i + 1) if j in track.boxes]
+    return _square_view(hist, hist[-SMOOTH:], n, size)
+
+
+def fisheye_clip_view(track, frames_idx: list[int], n: int) -> tuple[float, float, float]:
+    from kukkiri.vr import track_box
+
+    boxes = [track_box(track, i, n) for i in [i for i in frames_idx if i in track.boxes] or [max(track.boxes)]]
+    whole = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+    return _square_view([whole], [whole], n)
+
+
+def _fisheye_canvas(track, frames_idx: list[int], frames, size: int, views: list) -> ClipCanvas:
+    import torch
+
+    from kukkiri.vr import eye_bounds, to_canvas, view_rect
+
+    n = track.fisheye
+    e0 = eye_bounds(track.boxes[min(track.boxes)], 2 * n)[0]
+    rect_of = {v: view_rect(v, n, e0) for v in set(views)}
+    crops = []
+    for i, view in zip(frames_idx, views):
+        f = frames[i]
+        f = f if isinstance(f, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(f)).cuda()
+        crops.append(to_canvas(f, view, size, n, e0))
+    k, s = len(views), size / max(v[2] for v in views)
+    return ClipCanvas(list(frames_idx), [rect_of[v] for v in views], (s, s), [(size, size)] * k, [(0, 0)] * k,
+                      torch.stack(crops), views, n)
+
+
 def build_clip_canvas_gpu(track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
+    n = getattr(track, "fisheye", None)
+    if n:
+        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_frame_view(track, i, n, size) for i in frames_idx])
     hw = getattr(frames, "hw", None) or tuple(frames[0].shape[:2])
     rects, s = _windows_and_scale(track, frames_idx, hw, size)
-    return _canvas_gpu(frames_idx, frames, size, rects, s, getattr(track, "fisheye", None))
+    return _canvas_gpu(frames_idx, frames, size, rects, s)
 
 
 def clip_window(track, frames_idx: list[int], frame_hw: tuple[int, int]) -> Box:
@@ -94,10 +137,13 @@ def clip_window(track, frames_idx: list[int], frame_hw: tuple[int, int]) -> Box:
 
 
 def build_fixed_canvas_gpu(track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
+    n = getattr(track, "fisheye", None)
+    if n:
+        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_clip_view(track, frames_idx, n)] * len(frames_idx))
     hw = getattr(frames, "hw", None) or tuple(frames[0].shape[:2])
     rect = clip_window(track, frames_idx, hw)
     s = size / max(rect[2] - rect[0], rect[3] - rect[1])
-    return _canvas_gpu(frames_idx, frames, size, [rect] * len(frames_idx), s, getattr(track, "fisheye", None))
+    return _canvas_gpu(frames_idx, frames, size, [rect] * len(frames_idx), s)
 
 
 def fixed_canvas_layout(track, frames_idx: list[int], frame_hw: tuple[int, int], size: int) -> ClipCanvas:
@@ -108,23 +154,10 @@ def fixed_canvas_layout(track, frames_idx: list[int], frame_hw: tuple[int, int],
     return ClipCanvas(list(frames_idx), [rect] * n, (s, s), [th_tw] * n, [pad] * n, None)
 
 
-def _canvas_gpu(frames_idx: list[int], frames, size: int, rects: list[Box], s: float, fisheye: int | None = None):
+def _canvas_gpu(frames_idx: list[int], frames, size: int, rects: list[Box], s: float):
     import torch
     import torch.nn.functional as F
 
-    if fisheye:
-        from kukkiri.vr import to_canvas
-
-        crops, boxes = [], []
-        for i, rect in zip(frames_idx, rects):
-            f = frames[i]
-            f = f if isinstance(f, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(f)).cuda()
-            c, box = to_canvas(f, rect, size, fisheye)
-            crops.append(c)
-            boxes.append(box)
-        n = len(rects)
-        return ClipCanvas(list(frames_idx), rects, (s, s), [(size, size)] * n, [(0, 0)] * n, torch.stack(crops), boxes,
-                          fisheye)
     sizes, pads, crops = [], [], []
     for i, (x0, y0, x1, y1) in zip(frames_idx, rects):
         (th, tw), (top, left) = _fit((x0, y0, x1, y1), s, size)

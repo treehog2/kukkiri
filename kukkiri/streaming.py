@@ -84,7 +84,8 @@ def _crop(canvas, pads, sizes, rect, fish, eye, scale):
     if fish is not None:
         from kukkiri.vr import from_canvas
 
-        return from_canvas(canvas, rect, fish[0], eye)
+        crop, covered = from_canvas(canvas, rect, fish[0], eye)
+        return crop * covered, covered
     crop = canvas[top * scale : (top + th) * scale, left * scale : (left + tw) * scale]
     crop = crop.permute(2, 0, 1)[None].float()
     if x1 - x0 > crop.shape[-1]:
@@ -95,20 +96,22 @@ def _crop(canvas, pads, sizes, rect, fish, eye, scale):
 def _sum_crops(parts):
     if len(parts) == 1:
         _, canvas, pads, sizes, rect, fish, eye, scale = parts[0]
-        return _crop(canvas, pads, sizes, rect, fish, eye, scale), None, rect
+        crop = _crop(canvas, pads, sizes, rect, fish, eye, scale)
+        return (*crop, rect) if fish is not None else (crop, None, rect)
     s = tot = old = None
     for w, canvas, pads, sizes, rect, fish, eye, scale in parts:
         crop = _crop(canvas, pads, sizes, rect, fish, eye, scale)
+        add, wt = (w * crop[0], w * crop[1]) if fish is not None else (w * crop, w)
         if s is None:
-            s, tot, old = w * crop, w, rect
+            s, tot, old = add, wt, rect
             continue
         if old == rect:
-            s, tot = s + w * crop, tot + w
+            s, tot = s + add, tot + wt
             continue
         u = (min(old[0], rect[0]), min(old[1], rect[1]), max(old[2], rect[2]), max(old[3], rect[3]))
-        s2 = crop.new_zeros((3, u[3] - u[1], u[2] - u[0]))
-        t2 = crop.new_zeros((1, u[3] - u[1], u[2] - u[0]))
-        for r, add, wt in ((old, s, tot), (rect, w * crop, w)):
+        s2 = s.new_zeros((3, u[3] - u[1], u[2] - u[0]))
+        t2 = s.new_zeros((1, u[3] - u[1], u[2] - u[0]))
+        for r, add, wt in ((old, s, tot), (rect, add, wt)):
             ys, xs = slice(r[1] - u[1], r[3] - u[1]), slice(r[0] - u[0], r[2] - u[0])
             s2[:, ys, xs] += add
             t2[:, ys, xs] += wt
@@ -188,6 +191,8 @@ class AlphasAhead:
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="kukkiri-mask")
 
     def put(self, tr, sp, wts, cc) -> None:
+        if getattr(cc, "fish", None):
+            return
         with self._lock:
             for k, fi in enumerate(sp):
                 mask = tr.masks.get(fi)
@@ -254,10 +259,17 @@ def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarra
         made = ahead.take(key) if ahead is not None else None
         if key not in acc:
             continue
-        s, tot, rect = _sum_crops(acc.pop(key))
+        parts = acc.pop(key)
+        eye = next((p[6] for p in parts if p[5] is not None), None)
+        s, tot, rect = _sum_crops(parts)
         x0, y0, x1, y1 = rect
         fix = fi in tr.ltx_frames
-        m = _alpha_on(tr.masks.get(fi), rect, frame_hw, s.device, made)
+        if eye:
+            from kukkiri.vr import blend_alpha as fisheye_alpha
+
+            m = fisheye_alpha(tr, fi, rect, eye, s.device)
+        else:
+            m = _alpha_on(tr.masks.get(fi), rect, frame_hw, s.device, made)
         valid = None
         if isinstance(tot, torch.Tensor):
             crop = s / tot.clamp_min(1e-6)

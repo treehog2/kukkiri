@@ -37,6 +37,10 @@ def _boxes_touch(a: Box, b: Box) -> bool:
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
 
 
+def _union(boxes: list[Box]) -> Box:
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
 def _same_region(a: Detection, b: Detection) -> bool:
     if a.mask is not None and b.mask is not None and a.mask.shape == b.mask.shape:
         return _boxes_touch(a.box, b.box) and bool(np.logical_and(a.mask, b.mask).any())
@@ -83,13 +87,14 @@ def merge_regions(dets: list[Detection]) -> list[Detection]:
         if len(g) == 1:
             out.append(g[0])
             continue
-        box = (min(d.box[0] for d in g), min(d.box[1] for d in g), max(d.box[2] for d in g), max(d.box[3] for d in g))
+        box = _union([d.box for d in g])
+        fish = _union([d.fisheye for d in g]) if all(d.fisheye for d in g) else None
         masks = [d.mask for d in g if d.mask is not None]
         mask = np.logical_or.reduce(masks) if masks and all(m.shape == masks[0].shape for m in masks) else None
         face = max((d.score for d in g if d.label == FACE_LABEL), default=-1.0)
         plain = max((d.score for d in g if d.label != FACE_LABEL), default=-1.0)
         label = FACE_LABEL if face >= plain else next(d.label for d in g if d.label != FACE_LABEL)
-        out.append(Detection(box, max(d.score for d in g), label, mask))
+        out.append(Detection(box, max(d.score for d in g), label, mask, fish))
     return out
 
 
@@ -136,6 +141,7 @@ class Track:
     boxes: dict[int, Box] = field(default_factory=dict)
     masks: dict[int, np.ndarray] = field(default_factory=dict)
     seen: list[int] = field(default_factory=list)
+    fish_boxes: dict[int, Box] = field(default_factory=dict)
     face_frames: int = 0
     face_score: float = 0.0
     score: float = 0.0
@@ -165,13 +171,18 @@ class Track:
         if self.seen:
             a = self.seen[-1]
             ba, bb = np.array(self.boxes[a], float), np.array(det.box, float)
+            fa = self.fish_boxes.get(a)
             for f in range(a + 1, fi):
                 t = (f - a) / (fi - a)
                 self.boxes[f] = tuple(int(round(x)) for x in ba + t * (bb - ba))
+                if fa and det.fisheye:
+                    self.fish_boxes[f] = tuple(int(round(p + t * (q - p))) for p, q in zip(fa, det.fisheye))
                 m = self.masks.get(a) if t < 0.5 else det.mask
                 if m is not None:
                     self.masks[f] = m
         self.boxes[fi] = det.box
+        if det.fisheye:
+            self.fish_boxes[fi] = det.fisheye
         self.face_frames += det.label == FACE_LABEL
         self.face_score += det.score if det.label == FACE_LABEL else 0.0
         self.score += det.score
