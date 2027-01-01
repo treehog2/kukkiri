@@ -1,6 +1,9 @@
+"""BasicVSR++ adapted from MMagic with motion reuse and Metal alignment for MPS inference."""
+
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -40,22 +43,47 @@ class ModulatedDeformConv2d(nn.Module):
         return deform_conv2d(x, offset, self.weight, self.bias, self.stride, self.padding, self.dilation, mask=mask)
 
 
+def _flow_grid(flow, dtype):
+    h, w = flow.shape[-3:-1]
+    grid_y, grid_x = torch.meshgrid(
+        torch.arange(0, h, device=flow.device, dtype=dtype),
+        torch.arange(0, w, device=flow.device, dtype=dtype),
+        indexing="ij",
+    )
+    positions = torch.stack((grid_x, grid_y), 2) + flow
+    gx = 2.0 * positions[..., 0] / max(w - 1, 1) - 1.0
+    gy = 2.0 * positions[..., 1] / max(h - 1, 1) - 1.0
+    return torch.stack((gx, gy), dim=-1)
+
+
 def flow_warp(x, flow, interpolation="bilinear", padding_mode="zeros", align_corners=True):
     if x.size()[-2:] != flow.size()[1:3]:
         raise ValueError(f"spatial sizes of input {x.size()[-2:]} and flow {flow.size()[1:3]} differ")
-    _, _, h, w = x.size()
-    grid_y, grid_x = torch.meshgrid(
-        torch.arange(0, h, device=flow.device, dtype=x.dtype),
-        torch.arange(0, w, device=flow.device, dtype=x.dtype),
-        indexing="ij",
+    grid = _flow_grid(flow, x.dtype).to(x)
+    return F.grid_sample(x, grid, mode=interpolation, padding_mode=padding_mode, align_corners=align_corners)
+
+
+class _Motion(NamedTuple):
+    grid: torch.Tensor
+    second_flow: torch.Tensor
+    second_grid: torch.Tensor
+
+
+def _prepare_motion(flows: torch.Tensor, backward: bool) -> _Motion | None:
+    """Batch the motion shared by both passes in a direction before recurrent propagation."""
+    n, t, _, h, w = flows.shape
+    if t < 2:
+        return None
+    grid = _flow_grid(flows.movedim(2, -1), flows.dtype)
+    # A backward pass visits the higher-indexed flow first.
+    current, previous = slice(1, None), slice(None, -1)
+    if backward:
+        current, previous = previous, current
+    warped = F.grid_sample(
+        flows[:, previous].reshape(-1, 2, h, w), grid[:, current].reshape(-1, h, w, 2), align_corners=True
     )
-    grid = torch.stack((grid_x, grid_y), 2)
-    grid.requires_grad = False
-    grid_flow = grid + flow
-    gx = 2.0 * grid_flow[:, :, :, 0] / max(w - 1, 1) - 1.0
-    gy = 2.0 * grid_flow[:, :, :, 1] / max(h - 1, 1) - 1.0
-    grid_flow = torch.stack((gx, gy), dim=3).to(x)
-    return F.grid_sample(x, grid_flow, mode=interpolation, padding_mode=padding_mode, align_corners=align_corners)
+    second_flow = flows[:, current] + warped.view(n, t - 1, 2, h, w)
+    return _Motion(grid, second_flow, _flow_grid(second_flow.movedim(2, -1), flows.dtype))
 
 
 def _default_init_weights(module: nn.Module, scale: float = 1.0) -> None:
@@ -79,7 +107,10 @@ class ResidualBlockNoBN(nn.Module):
                 _default_init_weights(m, 0.1)
 
     def forward(self, x):
-        return x + self.conv2(self.relu(self.conv1(x))) * self.res_scale
+        residual = self.conv2(self.relu(self.conv1(x)))
+        if self.res_scale != 1.0 or x.device.type != "mps":
+            residual = residual * self.res_scale
+        return x + residual
 
 
 class ResidualBlocksWithInputConv(nn.Module):
@@ -189,6 +220,17 @@ class SecondOrderDeformableAlignment(ModulatedDeformConv2d):
 
     def forward(self, x, extra_feat, flow_1, flow_2):
         out = self.conv_offset(torch.cat([extra_feat, flow_1, flow_2], dim=1))
+        if (
+            x.device.type == "mps"
+            and not torch.is_grad_enabled()
+            and self.deform_groups == 16
+            and self.stride == self.padding == self.dilation == (1, 1)
+        ):
+            from kukkiri.mps_alignment import align
+
+            result = align(x, out, flow_1, flow_2, self.weight, self.bias, self.max_residue_magnitude)
+            if result is not None:
+                return result
         o1, o2, mask = torch.chunk(out, 3, dim=1)
         offset = self.max_residue_magnitude * torch.tanh(torch.cat((o1, o2), dim=1))
         offset_1, offset_2 = torch.chunk(offset, 2, dim=1)
@@ -244,7 +286,7 @@ class BasicVSRPlusPlusNet(nn.Module):
         flows_forward = self.spynet(lqs_2, lqs_1).view(n, t - 1, 2, h, w)
         return flows_forward, flows_backward
 
-    def propagate(self, feats, flows, module_name):
+    def propagate(self, feats, flows, module_name, motion: _Motion | None = None):
         n, t, _, h, w = flows.size()
         frame_idx = list(range(0, t + 1))
         flow_idx = list(range(-1, t))
@@ -253,20 +295,29 @@ class BasicVSRPlusPlusNet(nn.Module):
         if "backward" in module_name:
             frame_idx = frame_idx[::-1]
             flow_idx = frame_idx
-        feat_prop = flows.new_zeros(n, self.mid_channels, h, w)
+        empty = flows.new_zeros(n, self.mid_channels, h, w)
+        feat_prop = empty
         for i, idx in enumerate(frame_idx):
             feat_current = feats["spatial"][mapping_idx[idx]]
             if i > 0:
                 flow_n1 = flows[:, flow_idx[i]]
-                cond_n1 = flow_warp(feat_prop, flow_n1.permute(0, 2, 3, 1))
-                feat_n2 = torch.zeros_like(feat_prop)
-                flow_n2 = torch.zeros_like(flow_n1)
-                cond_n2 = torch.zeros_like(cond_n1)
-                if i > 1:
+                if motion is None:
+                    cond_n1 = flow_warp(feat_prop, flow_n1.permute(0, 2, 3, 1))
+                else:
+                    cond_n1 = F.grid_sample(feat_prop, motion.grid[:, flow_idx[i]], align_corners=True)
+                if i == 1:
+                    feat_n2 = cond_n2 = empty
+                    flow_n2 = torch.zeros_like(flow_n1)
+                else:
                     feat_n2 = feats[module_name][-2]
-                    flow_n2 = flows[:, flow_idx[i - 1]]
-                    flow_n2 = flow_n1 + flow_warp(flow_n2, flow_n1.permute(0, 2, 3, 1))
-                    cond_n2 = flow_warp(feat_n2, flow_n2.permute(0, 2, 3, 1))
+                    if motion is None:
+                        flow_n2 = flows[:, flow_idx[i - 1]]
+                        flow_n2 = flow_n1 + flow_warp(flow_n2, flow_n1.permute(0, 2, 3, 1))
+                        cond_n2 = flow_warp(feat_n2, flow_n2.permute(0, 2, 3, 1))
+                    else:
+                        pair = min(flow_idx[i - 1], flow_idx[i])
+                        flow_n2 = motion.second_flow[:, pair]
+                        cond_n2 = F.grid_sample(feat_n2, motion.second_grid[:, pair], align_corners=True)
                 cond = torch.cat([cond_n1, feat_current, cond_n2], dim=1)
                 feat_prop = torch.cat([feat_prop, feat_n2], dim=1)
                 feat_prop = self.deform_align[module_name](feat_prop, cond, flow_n1, flow_n2)
@@ -306,10 +357,18 @@ class BasicVSRPlusPlusNet(nn.Module):
         feats_ = feats_.view(n, t, -1, fh, fw)
         feats = {"spatial": [feats_[:, i] for i in range(0, t)]}
         assert lqs_downsample.size(3) >= 64 and lqs_downsample.size(4) >= 64, "flow input must be >= 64px"
-        flows_forward, flows_backward = self.compute_flow(lqs_downsample)
+        if t == 1 and lqs.device.type == "mps":
+            # SPyNet has no frame pairs and some MPS operators reject empty batches.
+            flows_forward = flows_backward = lqs.new_empty(n, 0, 2, fh, fw)
+        else:
+            flows_forward, flows_backward = self.compute_flow(lqs_downsample)
+        flows = {"backward": flows_backward, "forward": flows_forward}
+        motion = {}
+        if lqs.device.type == "mps" and not torch.is_grad_enabled():
+            motion = {key: _prepare_motion(value, key == "backward") for key, value in flows.items()}
         for iter_ in [1, 2]:
-            for direction in ["backward", "forward"]:
+            for direction, flow in flows.items():
                 module = f"{direction}_{iter_}"
                 feats[module] = []
-                feats = self.propagate(feats, flows_backward if direction == "backward" else flows_forward, module)
+                feats = self.propagate(feats, flow, module, motion.get(direction))
         return self.upsample(lqs, feats)
