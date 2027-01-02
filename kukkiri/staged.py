@@ -105,12 +105,11 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
             cc = build_fixed_canvas_gpu(tr, sp, frames, ltx.canvas)
             p = work / f"ltx_{tr.track_id}_{sp[0]}.npz"
             prev = leads.pop((tr.track_id, sp[0]), None)
-            fish = bool(getattr(tr, "fisheye", None))
-            lead = lead_canvas(prev, cc, frames, ltx.canvas) if prev and not fish else None
+            lead = lead_canvas(prev, cc, frames, ltx.canvas) if prev else None
             if release_early:
                 release(k + 1)
             restored = ltx.restore_canvas(cc.crops, lead)
-            if not fish and (tr.track_id, sp[-1] - SEAM + 1) in starts:
+            if (tr.track_id, sp[-1] - SEAM + 1) in starts:
                 leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(cc, restored)
             saving.append(pool.submit(_save_clip, p, restored))
             while len(saving) > SAVERS:

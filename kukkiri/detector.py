@@ -54,6 +54,7 @@ class Detection:
     score: float
     label: int = 1
     mask: np.ndarray | None = None
+    fisheye: tuple[int, int, int, int] | None = None  # its box in the eye's fisheye view, when found there
 
 
 def _model_class(size: RFDETRSize):

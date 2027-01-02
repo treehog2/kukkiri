@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- VR with `--vr-lens fisheye`: mosaics near the bottom of each eye come out much sharper. Their window is now chosen in the fisheye view, where it no longer grows to most of the eye's width
+- VR with `--vr-lens fisheye` and kiyo-ltx: each clip of a mosaic now continues from the previous one, as in other videos, so its details change less every few seconds
+
+### Fixes
+
+- VR with `--vr-lens fisheye`: only the mosaic and a soft edge around it are replaced. The whole window around it was, which blurred the picture next to the mosaic
+
 ## 0.20.1
 
 ### Improvements
