@@ -95,12 +95,11 @@ def fisheye_clip_view(track, frames_idx: list[int], n: int) -> tuple[float, floa
     return _square_view([whole], [whole], n)
 
 
-def _fisheye_canvas(track, frames_idx: list[int], frames, size: int, views: list) -> ClipCanvas:
+def _fisheye_canvas(track, frames_idx: list[int], frames, size: int, views: list, n: int) -> ClipCanvas:
     import torch
 
     from kukkiri.vr import eye_bounds, to_canvas, view_rect
 
-    n = track.fisheye
     e0 = eye_bounds(track.boxes[min(track.boxes)], 2 * n)[0]
     rect_of = {v: view_rect(v, n, e0) for v in set(views)}
     crops = []
@@ -116,7 +115,7 @@ def _fisheye_canvas(track, frames_idx: list[int], frames, size: int, views: list
 def build_clip_canvas_gpu(track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
     n = getattr(track, "fisheye", None)
     if n:
-        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_frame_view(track, i, n, size) for i in frames_idx])
+        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_frame_view(track, i, n, size) for i in frames_idx], n)
     hw = getattr(frames, "hw", None) or tuple(frames[0].shape[:2])
     rects, s = _windows_and_scale(track, frames_idx, hw, size)
     return _canvas_gpu(frames_idx, frames, size, rects, s)
@@ -139,7 +138,7 @@ def clip_window(track, frames_idx: list[int], frame_hw: tuple[int, int]) -> Box:
 def build_fixed_canvas_gpu(track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
     n = getattr(track, "fisheye", None)
     if n:
-        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_clip_view(track, frames_idx, n)] * len(frames_idx))
+        return _fisheye_canvas(track, frames_idx, frames, size, [fisheye_clip_view(track, frames_idx, n)] * len(frames_idx), n)
     hw = getattr(frames, "hw", None) or tuple(frames[0].shape[:2])
     rect = clip_window(track, frames_idx, hw)
     s = size / max(rect[2] - rect[0], rect[3] - rect[1])

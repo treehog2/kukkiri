@@ -211,3 +211,26 @@ def test_overlapping_clips_with_different_windows_blend_without_a_hole():
     u, v = vr.equirect_to_fisheye(x, y, n)
     inside = (u > 462) & (u < 562) & (v > 912) & (v < 1012)
     assert (out.cpu().numpy()[:, n:, 0][inside] > 185).all()
+
+
+class _Flipping:
+    """A track whose fisheye flag the detector clears right after the restorer has read it."""
+
+    def __init__(self, tr, n):
+        self._tr, self._reads = tr, iter([n])
+
+    def __getattr__(self, name):
+        return getattr(self._tr, name)
+
+    @property
+    def fisheye(self):
+        return next(self._reads, None)
+
+
+def test_the_fisheye_flag_may_change_while_a_clip_is_cut_out():
+    n = 1024
+    tr = _fisheye_track(n, 128, (206, 400, 306, 500))
+    frame = torch.full((n, 2 * n, 3), 50, dtype=torch.uint8, device=DEVICE)
+    for build in (build_clip_canvas_gpu, build_fixed_canvas_gpu):
+        cc = build(_Flipping(tr, n), [0, 1, 2], [frame] * 3, 256)
+        assert cc.eye == n and len(cc.fish) == 3
